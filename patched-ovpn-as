@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+#
+# Increase OpenVPN-AS concurrent-connections limit to 8888
+# Works with whatever Python-version egg is installed
+
+set -eo pipefail
+
+############################################################
+# 0a. Pre-declare the egg-path variable to avoid ‘-u’ trap #
+############################################################
+EGG_PATH=""
+
+############################################################
+# 0. Auto-detect the exact egg file name in the container  #
+############################################################
+CONTAINER=${1:-openvpnas}  # change if your container has another name
+
+# Look for the pyovpn egg, but never fail the script here
+EGG_PATH=$(
+  docker exec "$CONTAINER" \
+    bash -c 'ls /usr/local/openvpn_as/lib/python/pyovpn-2.0-py*.egg' \
+  | head -n1 \
+  || true
+)
+
+if [[ -z $EGG_PATH ]]; then
+  echo "ERROR: pyovpn-2.0-py*.egg not found in container"
+  exit 1
+fi
+
+# Safe to turn on ‘-u’ now since EGG_PATH is at least an empty string
+set -u
+
+EGG_NAME=$(basename "$EGG_PATH")
+echo "Detected egg: $EGG_NAME"
+
+############################################################
+# 1. Stop the OpenVPN-AS service                           #
+############################################################
+echo "==== Stopping openvpnas..."
+docker exec -u 0 "$CONTAINER" systemctl stop openvpnas
+
+############################################################
+# 2. Create working directory inside container             #
+############################################################
+docker exec -u 0 "$CONTAINER" bash -c "
+  set -euo pipefail
+  cd /tmp
+  rm -rf ovpn-patch
+  mkdir -p ovpn-patch && cd ovpn-patch
+
+  ##########################################################
+  # 3. Backup & copy the egg                               #
+  ##########################################################
+  cp /usr/local/openvpn_as/lib/python/$EGG_NAME{,.bak}
+  cp /usr/local/openvpn_as/lib/python/$EGG_NAME .
+
+  ##########################################################
+  # 4. Unpack                                              #
+  ##########################################################
+  unzip -q $EGG_NAME
+
+  ##########################################################
+  # 5. Patch: force concurrent_connections to 8888        #
+  ##########################################################
+  cd pyovpn/lic/
+  mv uprop.pyc uprop2.pyc
+
+  cat > uprop.py <<'PY_EOF'
+from pyovpn.lic import uprop2
+old_figure = None
+
+def new_figure(self, licdict):
+    ret = old_figure(self, licdict)
+    ret['concurrent_connections'] = 8888
+    return ret
+
+for attr in dir(uprop2):
+    if attr.startswith('__'):
+        continue
+    if attr == 'UsageProperties':
+        old_figure = uprop2.UsageProperties.figure
+        uprop2.UsageProperties.figure = new_figure
+    globals()[attr] = getattr(uprop2, attr)
+PY_EOF
+
+  ##########################################################
+  # 6. Re-compile                                          #
+  ##########################################################
+  python3 -O -m compileall uprop.py
+  mv __pycache__/uprop.*.pyc uprop.pyc
+
+  ##########################################################
+  # 7. Repack                                              #
+  ##########################################################
+  cd ../..
+  zip -rq $EGG_NAME ./pyovpn ./EGG-INFO ./common
+  mv $EGG_NAME /usr/local/openvpn_as/lib/python/
+
+  ##########################################################
+  # 8. Restart the service                                 #
+  ##########################################################
+  systemctl start openvpnas
+  echo '==== Done — patched to 8888 concurrent connections'
+"
+
+############################################################
+# 9. (Optional) check status                               #
+############################################################
+docker exec "$CONTAINER" systemctl status openvpnas --no-pager
